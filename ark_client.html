@@ -1,0 +1,341 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>ArkSensor Realtime Prototype</title>
+  <style>
+    body { font-family: system-ui; background:#111; color:#eee; margin:24px; }
+    video, img { width: 48%; background:#000; border:1px solid #444; }
+    .row { display:flex; gap:16px; align-items:flex-start; }
+    input { width:70%; padding:10px; }
+    button { padding:10px 16px; }
+    pre { background:#222; padding:12px; }
+  </style>
+</head>
+<body>
+  <h1>ArkSensor Realtime World Model Prototype</h1>
+  <p>Dev transport: webcam → JPEG frames over WebSocket → realtime transform → display.</p>
+
+  <div>
+    <input id="prompt" value="cinematic warm environment transformation" />
+    <button onclick="sendPrompt()">Send Prompt</button>
+    <button onclick="start()">Start Camera</button>
+    <button onclick="startCall()">Start Call</button>
+  </div>
+
+  <div>
+    <label><input type="checkbox" id="sharpness" onchange="updatePrompt()"> Sharp</label>
+    <label><input type="checkbox" id="clean" onchange="updatePrompt()"> Clean View</label>
+  </div>
+
+  <div>
+    <input id="fileInput" type="file" accept="image/*" />
+    <button onclick="uploadFile()">Upload as Live Source</button>
+    <button onclick="toggleUploadPause()" id="pauseUploadBtn">Pause Upload Source</button>
+    <button onclick="stopUploadedVideoLoop()">Stop Upload Loop</button>
+  </div>
+
+  <div class="row">
+    <div>
+      <h3>Local source</h3>
+      <video id="cam" autoplay muted playsinline></video>
+    </div>
+    <div>
+      <h3>Preview output</h3>
+      <img id="out" />
+    </div>
+    <div>
+      <h3>Remote transformed call</h3>
+      <video id="remote" autoplay playsinline muted></video>
+    </div>
+  </div>
+
+  <div class="row">
+    <div>
+      <h3>Uploaded image</h3>
+      <img id="uploadOut" />
+    </div>
+  </div>
+
+  <pre id="metrics"></pre>
+  <pre id="uploadStatus"></pre>
+
+<script>
+let ws, stream, timer, uploadLoopTimer, uploadedImage = null;
+let wsOpenPromise = null;
+let uploadPaused = false;
+let lastFrameData = null;
+let localStream = null;
+let localPc = null;
+let remotePc = null;
+let transformCanvas = null;
+let transformCtx = null;
+let animationFrameId = null;
+const cam = document.getElementById('cam');
+const remoteVideo = document.getElementById('remote');
+const out = document.getElementById('out');
+const metrics = document.getElementById('metrics');
+const uploadStatus = document.getElementById('uploadStatus');
+
+function getWebSocketUrl() {
+  const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${scheme}//${window.location.host}/ws`;
+}
+
+function connect() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return wsOpenPromise || Promise.resolve();
+  }
+
+  ws = new WebSocket(getWebSocketUrl());
+  wsOpenPromise = new Promise((resolve, reject) => {
+    ws.onopen = () => {
+      uploadStatus.textContent = 'WebSocket connected';
+      resolve();
+    };
+    ws.onerror = (ev) => {
+      console.error('WebSocket error', ev);
+      uploadStatus.textContent = 'WebSocket error';
+      reject(new Error('WebSocket connection failed'));
+    };
+    ws.onclose = () => {
+      uploadStatus.textContent = 'WebSocket disconnected';
+      wsOpenPromise = null;
+    };
+  });
+
+  ws.onmessage = async (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'frame') {
+      if (msg.data !== lastFrameData) {
+        lastFrameData = msg.data;
+        out.src = msg.data;
+      }
+      metrics.textContent = JSON.stringify(msg.metrics, null, 2);
+    }
+  };
+
+  return wsOpenPromise;
+}
+
+async function sendPrompt() {
+  try {
+    await connect();
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error('WebSocket is not open');
+    }
+    ws.send(JSON.stringify({type:'prompt', prompt:document.getElementById('prompt').value}));
+  } catch (err) {
+    console.error('Unable to send prompt:', err);
+  }
+}
+
+async function getLocalMedia() {
+  if (localStream) return localStream;
+  localStream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, frameRate: 30 }, audio: false });
+  cam.srcObject = localStream;
+  return localStream;
+}
+
+function initTransformCanvas() {
+  if (transformCanvas) return;
+  transformCanvas = document.createElement('canvas');
+  transformCanvas.width = 640;
+  transformCanvas.height = 360;
+  transformCtx = transformCanvas.getContext('2d');
+}
+
+function getVideoFilters() {
+  const prompt = (document.getElementById('prompt').value || '').toLowerCase();
+  const filters = [];
+
+  if (prompt.includes('warm')) {
+    filters.push('sepia(0.16)', 'saturate(1.2)');
+  }
+  if (prompt.includes('cool')) {
+    filters.push('hue-rotate(180deg)', 'saturate(1.05)');
+  }
+  if (prompt.includes('bright')) {
+    filters.push('brightness(1.15)');
+  }
+  if (prompt.includes('dark')) {
+    filters.push('brightness(0.88)');
+  }
+  if (prompt.includes('cinematic')) {
+    filters.push('contrast(1.1)');
+  }
+  if (document.getElementById('sharpness').checked) {
+    filters.push('contrast(1.05)');
+  }
+  if (document.getElementById('clean').checked) {
+    filters.push('brightness(1.03)');
+  }
+
+  return filters.length ? filters.join(' ') : 'none';
+}
+
+function drawTransformedFrame() {
+  if (!localStream || !transformCtx) return;
+  if (cam.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+    transformCtx.filter = getVideoFilters();
+    transformCtx.drawImage(cam, 0, 0, transformCanvas.width, transformCanvas.height);
+    out.src = transformCanvas.toDataURL('image/jpeg', 0.78);
+  }
+}
+
+function startPreviewLoop() {
+  initTransformCanvas();
+  if (animationFrameId) return;
+  const loop = () => {
+    drawTransformedFrame();
+    animationFrameId = requestAnimationFrame(loop);
+  };
+  loop();
+}
+
+function stopPreviewLoop() {
+  if (animationFrameId) {
+    cancelAnimationFrame(animationFrameId);
+    animationFrameId = null;
+  }
+}
+
+async function startCall() {
+  await getLocalMedia();
+  initTransformCanvas();
+  startPreviewLoop();
+
+  if (localPc && remotePc) return;
+
+  localPc = new RTCPeerConnection();
+  remotePc = new RTCPeerConnection();
+
+  localPc.onicecandidate = (event) => {
+    if (event.candidate) {
+      remotePc.addIceCandidate(event.candidate).catch(console.error);
+    }
+  };
+
+  remotePc.onicecandidate = (event) => {
+    if (event.candidate) {
+      localPc.addIceCandidate(event.candidate).catch(console.error);
+    }
+  };
+
+  remotePc.ontrack = (event) => {
+    if (remoteVideo.srcObject !== event.streams[0]) {
+      remoteVideo.srcObject = event.streams[0];
+    }
+  };
+
+  const transformedStream = transformCanvas.captureStream(30);
+  transformedStream.getTracks().forEach((track) => localPc.addTrack(track, transformedStream));
+
+  const offer = await localPc.createOffer();
+  await localPc.setLocalDescription(offer);
+  await remotePc.setRemoteDescription(offer);
+  const answer = await remotePc.createAnswer();
+  await remotePc.setLocalDescription(answer);
+  await localPc.setRemoteDescription(answer);
+}
+
+function updatePrompt() {
+  let prompt = document.getElementById('prompt').value.replace(/sharp|clean/gi, '').trim();
+  if (document.getElementById('sharpness').checked) {
+    prompt = (prompt + ' sharp').trim();
+  }
+  if (document.getElementById('clean').checked) {
+    prompt = (prompt + ' clean').trim();
+  }
+  document.getElementById('prompt').value = prompt;
+  sendPrompt();
+}
+
+async function uploadFile() {
+  const input = document.getElementById('fileInput');
+  const file = input.files[0];
+  if (!file) {
+    alert('Choose an image file first.');
+    return;
+  }
+
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('prompt', document.getElementById('prompt').value);
+
+  const res = await fetch('/transform-upload', {method: 'POST', body: formData});
+  const data = await res.json();
+  if (!res.ok) {
+    alert(data.detail || 'Upload failed');
+    return;
+  }
+
+  uploadedImage = new Image();
+  uploadedImage.onload = async () => {
+    document.getElementById('uploadOut').src = data.data;
+    try {
+      await sendPrompt();
+    } catch (err) {
+      console.warn('Prompt send failed after upload:', err);
+    }
+    startUploadedVideoLoop();
+  };
+  uploadedImage.src = data.data;
+  uploadStatus.textContent = JSON.stringify({filename: data.filename, content_type: data.content_type}, null, 2);
+}
+
+function startUploadedVideoLoop() {
+  if (uploadLoopTimer) clearInterval(uploadLoopTimer);
+
+  const sendUploadedFrame = () => {
+    if (!uploadedImage || !uploadedImage.complete || !ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({type:'frame', data: uploadedImage.src}));
+  };
+
+  sendUploadedFrame();
+  uploadLoopTimer = setInterval(() => {
+    if (uploadPaused) return;
+    sendUploadedFrame();
+  }, 500);
+}
+
+function stopUploadedVideoLoop() {
+  if (uploadLoopTimer) {
+    clearInterval(uploadLoopTimer);
+    uploadLoopTimer = null;
+  }
+}
+
+function toggleUploadPause() {
+  uploadPaused = !uploadPaused;
+  const btn = document.getElementById('pauseUploadBtn');
+  if (uploadPaused) {
+    btn.textContent = 'Resume Upload Source';
+    uploadStatus.textContent = 'Uploaded source paused';
+  } else {
+    btn.textContent = 'Pause Upload Source';
+    uploadStatus.textContent = 'Uploaded source resumed';
+  }
+}
+
+async function start() {
+  if (!ws || ws.readyState !== 1) connect();
+  stream = await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720,frameRate:30}, audio:false});
+  cam.srcObject = stream;
+  const canvas = document.createElement('canvas');
+  canvas.width = 640;
+  canvas.height = 360;
+  const ctx = canvas.getContext('2d');
+
+  await sendPrompt();
+
+  timer = setInterval(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ctx.drawImage(cam, 0, 0, canvas.width, canvas.height);
+    const data = canvas.toDataURL('image/jpeg', 0.72);
+    ws.send(JSON.stringify({type:'frame', data}));
+  }, 33);
+}
+</script>
+</body>
+</html>
